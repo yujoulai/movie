@@ -49,6 +49,13 @@ configuration = Configuration(
     access_token=channel_access_token
 )
 
+conn = pymysql.connect(
+            host=config['DB']['HOST'],
+            user=config['DB']['USER'],
+            password=config['DB']['PASSWORD'],
+            database=config['DB']['DATABASE']
+        )
+
 @app.route("/callback", methods=['POST'])
 def callback():
     # get X-Line-Signature header value
@@ -77,21 +84,11 @@ def message_text(event):
         for cinema in cinemas:
             reply_text += f"{cinema['name']} ({cinema['vicinity']})\n"
     elif input_parser[0] == "查詢剩餘座位":
-        conn = pymysql.connect(
-            host=config['DB']['HOST'],
-            user=config['DB']['USER'],
-            password=config['DB']['PASSWORD'],
-            database=config['DB']['DATABASE']
-        )
+        global conn
         remaining_seats = query_remaining_seats(conn, input_parser[1], input_parser[2])
         reply_text = f"剩餘座位數：{remaining_seats}"
     elif input_parser[0] == "訂票":
-        conn = pymysql.connect(
-            host=config['DB']['HOST'],
-            user=config['DB']['USER'],
-            password=config['DB']['PASSWORD'],
-            database=config['DB']['DATABASE']
-        )
+        global conn
         booking_id = book_ticket(conn, input_parser[1], input_parser[2], input_parser[3])
         # reply_text = f"訂票成功！訂票編號：{booking_id}"
         ### 還沒寫 ###
@@ -128,7 +125,7 @@ def get_latitude_longtitude(address):
 
 
 # 查詢剩餘座位 還沒好
-# DG 好像要再加上一個剩餘座位數的欄位之類的欸
+# DB 好像要再加上一個剩餘座位數的欄位之類的欸 
 def query_remaining_seats(conn, cinema_id, movie_id):    
     cursor = conn.cursor()
     query = "SELECT remaining_seats FROM screenings WHERE cinema_id = %s AND movie_id = %s"
