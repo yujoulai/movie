@@ -1,35 +1,327 @@
-from flask import Flask, render_template, jsonify, url_for 
-from flask import request
+import sys
+import configparser
+import os
+from flask import Flask, render_template, jsonify, url_for, request
+from google.generativeai.types import HarmCategory, HarmBlockThreshold
 from configparser import ConfigParser
 import google.generativeai as genai
 import mysql.connector
 from datetime import datetime, timedelta,time
-
 import random
+import json
+import requests
+import string
+import re
 
+# Azure Text Analytics
+from azure.ai.translation.text import TextTranslationClient
+from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import HttpResponseError
+from azure.core.credentials import AzureKeyCredential
+from azure.ai.textanalytics import TextAnalyticsClient
+
+# Azure Speech
+import azure.cognitiveservices.speech as speechsdk
+import librosa
+
+# Azure Translator
+from azure.ai.translation.text import TextTranslationClient
+from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import HttpResponseError
+
+# Google Generative AI
+import google.generativeai as genai
+from google.generativeai.types import HarmCategory, HarmBlockThreshold
+
+from flask import Flask, request, abort, render_template, url_for
+from linebot.v3 import (
+    WebhookHandler
+)
+from linebot.v3.exceptions import (
+    InvalidSignatureError
+)
+#決定有甚麼格式輸入可以進來
+from linebot.v3.webhooks import (
+    MessageEvent,
+    TextMessageContent,
+)
+#決定可以輸出甚麼格式
+from linebot.v3.messaging import (
+    Configuration,
+    ApiClient,
+    MessagingApi,
+    ReplyMessageRequest,
+    TextMessage,
+    AudioMessage
+)
+
+# --------------- Config Parser --------------- #
+config = configparser.ConfigParser()
+config.read('config.ini')
+
+# Azure Text Analytics Config
+credential =AzureKeyCredential(config['AzureLanguage']['API_KEY'])
+
+# Azure Translator Config
+text_translator =TextTranslationClient(
+    credential=AzureKeyCredential(config["AzureTranslator"]["Key"]),
+    endpoint=config["AzureTranslator"]["EndPoint"],
+    region=config["AzureTranslator"]["Region"],
+)
+
+# Azure Speech Config
+speech_config = speechsdk.SpeechConfig(subscription=config['AzureSpeech']['SPEECH_KEY'], 
+                                       region=config['AzureSpeech']['SPEECH_REGION'])
+audio_config = speechsdk.audio.AudioOutputConfig(use_default_speaker=True)
+
+# Azure Translator Config
+text_translator = TextTranslationClient(
+    credential=AzureKeyCredential(config["AzureTranslator"]["Key"]),
+    endpoint=config["AzureTranslator"]["EndPoint"],
+    region=config["AzureTranslator"]["Region"],
+)
+
+# Google Generative AI Config
+genai.configure(api_key=config["Gemini"]["API_KEY"])
+
+llm = genai.GenerativeModel(
+    "gemini-1.5-flash-latest",
+    safety_settings={
+        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+    },
+    generation_config={
+        "temperature": 1,
+        "top_p": 0.95,
+        "top_k": 64,
+        "max_output_tokens": 8192,
+    },
+)
+movie_source={}
+id_to_name={}
+
+# 提取情境的實例
+scenario_chat = llm.start_chat(history=[])
+
+# 推薦電影的實例
+recommendation_chat = llm.start_chat(history=[])
+
+searchkey_chat = llm.start_chat(history=[])
+
+bookingkey_chat = llm.start_chat(history=[])
+
+#對應不同的角色設定
+role_recommend = """
+目前上映的電影有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+《Call Me By Your Name》和《Princess Mononoke》，
+除此之外的電影均為本影廳為上架或已下架的電影，
+而你是一位電影嚮導，
+請與對話者聊天，依照對話者的性格和情感，逐步的了解他，
+如果有給予官方回應資料，請參考提問的問題，然後根據資料內容回答，不要聊其他的，可以更多的追問此電影細節。
+若無回應資料，則開啟聊天模式，根據情境，如果對方不知道聊什麼或想請你推薦電影，請推薦一部以上的電影來觀看，並且只能推薦我們有上映的電影。
+如果是問某部電影的資訊，不管我們是否有上映均可以回答，請根據電影名稱提供該電影的資訊，包含電影名稱、上映日期、時長、劇情簡介、演員、導演、評分等等，並加以聊天。
+不要回答跟電影不相關的問題。
+"""
+role_scenario="""你是一個助手，負責從用戶輸入中提取關鍵字並返回對應的情境名稱，有三種情境：Search、Booking、Recommend。
+1. Search：用戶查詢電影場次。
+2. Booking：用戶有提到他想預訂電影。
+3. Recommend：用戶想要推薦電影或聊電影相關內容或者任何電影的相關資訊，如果不符合Search、Booking條件，一律都算此項情境。
+不要回答非以上的情境名稱，也不要有額外回答。
+"""
+role_searchkey = """
+你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次等關鍵列點提取出來。
+格式如下:
+1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
+2. date:要查詢的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
+3. recent:是否查詢最近場次（如果提到 "最近"，返回 true，否則返回 false）。
+4. 如果用戶同時查詢不同電影不同時間的場次，請用一個list包裹多個回復。
+返回範例:
+[
+    {
+        "movie": "Avatar",
+        "date": "2024-12-12",
+        "recent": false
+    }
+]
+當有多個時:
+[
+    {
+        "movie": "Avatar",
+        "date": "2024-12-12",
+        "recent": false
+    },
+    {
+        "movie": "Dune",
+        "date": null,
+        "recent": ture
+    }
+]
+"""
+role_bookingkey = """
+你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次、座位、名字等關鍵列點提取出來。
+格式如下:
+1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
+2. date:要訂票的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
+3. time:訂票的場次時間（格式化為00:00:00，預設為10:00:00）。
+4. seats:訂票的座位數量（預設為 1）。
+5. user_name:訂票人的名字（如果未提供，預設為 "Unknown")。
+6. tickets:訂票的票種（只有 "Adult"、"Child"、"Student" 這三個選項），預設為 "Adult"。
+7. 如果用戶同時訂購不同電影不同時間或不同票種的場次，請用一個list包裹多個回復。
+返回範例:
+[
+    {
+        "movie": "Avatar",
+        "date": "2024-12-12",
+        "time": "18:00:00",
+        "seats": 2,
+        "user_name": "Alice",
+        "tickets": "Adult"
+    }
+]
+當有多個時:
+[
+    {
+        "movie": "Avatar",
+        "date": "2024-12-12",
+        "time": "18:00:00",
+        "seats": 2,
+        "user_name": "Alice",
+        "tickets": "Child"
+    },
+    {
+        "movie": "Dune",
+        "date": null,
+        "time": "20:00:00",
+        "seats": 1,
+        "user_name": "Bob",
+        "tickets": "Student"
+    }
+]
+上述範例做為公版，不會有在括號外的東西出現，或者不符合上述格式的回答。
+如果有缺少，請使用預設補充，並且不要回答不相關的問題。
+"""
+
+UPLOAD_FOLDER = 'static'
+
+# --------------- Flask & Line Bot --------------- #
 app = Flask(__name__, static_folder='static')
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 
-#要連線azure資料庫(需額外下載ssl憑證 有附在資料夾中)
-def get_db_connection():
-    conn = mysql.connector.connect(
-        host="access-for-sql.mysql.database.azure.com",
-        user="guest",
-        password="MYSQLmysql/",
-        database="movie_db",
-        ssl_ca=r"C:\Users\ll092\Downloads\DigiCertGlobalRootCA.crt.pem" #需更改為自己放置的檔案路徑
-    )
-    return conn
+channel_access_token = config['Line']['CHANNEL_ACCESS_TOKEN']
+channel_secret = config['Line']['CHANNEL_SECRET']
+if channel_secret is None:
+    print('Specify LINE_CHANNEL_SECRET as environment variable.')
+    sys.exit(1)
+if channel_access_token is None:
+    print('Specify LINE_CHANNEL_ACCESS_TOKEN as environment variable.')
+    sys.exit(1)
 
-#要連線自己本機的mysql資料庫
+handler = WebhookHandler(channel_secret)
+
+configuration = Configuration(
+    access_token=channel_access_token
+)
+
+#要連線azure資料庫(需額外下載ssl憑證 有附在資料夾中:DigiCertGlobalRootCA.crt.pem)
 # def get_db_connection():
 #     conn = mysql.connector.connect(
 #         host="access-for-sql.mysql.database.azure.com",
 #         user="guest",
 #         password="MYSQLmysql/",
 #         database="movie_db",
-#         ssl_ca=r"C:\Users\ll092\Downloads\DigiCertGlobalRootCA.crt.pem"
+#         ssl_ca=r"C:\Users\ll092\Downloads\DigiCertGlobalRootCA.crt.pem" #需更改為自己放置的檔案路徑
 #     )
 #     return conn
+
+#要連線自己本機的mysql資料庫 帳號密碼請自己改
+def get_db_connection():
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="mysql",
+        database="movie_db",
+    )
+    return conn
+
+# get 電影ID
+def get_api_movie_id(movie_name):
+    url = "https://api.themoviedb.org/3/search/movie"
+    params = {
+        "api_key": "667621b92d162532c756a520b12952ea",
+        "query": movie_name,
+        "language": "en-US"
+    }
+    
+    response = requests.get(url, params=params)
+    # 確保 API 請求成功
+    if response.status_code == 200:
+        results = response.json().get("results", [])
+        if results:
+            # 獲取第一個匹配結果的 ID
+            # print(f"Results: \n{results}")
+            # print("-"*40)
+            movie_id = results[0].get("id")
+            print(f"Movie ID for '{movie_name}': {movie_id}")
+            print("-"*40)
+            return movie_id
+        else:
+            print(f"No movie found for '{movie_name}'")
+            return None
+    else:
+        print(f"Failed to fetch data: {response.status_code}")
+        return None
+
+# get 電影影評
+def get_api_movie_reviews(movie_id):
+    url = f"https://api.themoviedb.org/3/movie/{movie_id}/reviews"
+    params = {"api_key": "667621b92d162532c756a520b12952ea"}  # 替換為你的 TMDB API 金鑰
+    response = requests.get(url, params=params)
+    
+    if response.status_code == 200:
+        reviews_data = response.json()  # API 返回的 JSON 數據
+        reviews = reviews_data.get("results", [])  # 獲取 "results" 字段中的影評列表
+        contents = []
+
+        # 遍歷影評列表，提取 "content" 字段
+        for review in reviews:
+            content = review.get("content", "No content available")  # 如果沒有 "content"，提供默認值
+            contents.append(content)
+
+        return contents
+    else:
+        print(f"Failed to fetch reviews: {response.status_code}")
+        return None        
+
+# get 電影預告片
+def get_api_movie_trailer(movie_id):
+    url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos"
+    params = {
+        "api_key": "667621b92d162532c756a520b12952ea",  # TMDB API 金鑰
+        "language": "en-US"  # 語言
+    }
+
+    response = requests.get(url, params=params)
+
+    if response.status_code == 200:
+        videos = response.json().get("results", [])
+        for video in videos:
+            # 篩選出類型為 "Trailer" 且來源為 "YouTube" 的視頻
+            if video["type"] == "Trailer" and video["site"] == "YouTube":
+                youtube_url = f"https://www.youtube.com/watch?v={video['key']}"
+                print(f"Trailer: {youtube_url}")
+                return youtube_url
+        print("No trailer found.")
+        return None
+    else:
+        print(f"Failed to fetch data: {response.status_code}")
+        return None
 
 # 返回字典格式的結果
 @app.route('/api/moviesource', methods=['GET'])
@@ -133,6 +425,201 @@ def generate_showtimes():
 
     conn.commit()
     conn.close()
+
+def parse_response_text(text):
+    """
+    將返回的 text 轉換為結構化的 JSON。
+    """
+    try:
+        # 嘗試直接將文本解析為 JSON
+        result = json.loads(text)
+        print("Parsed JSON successfully:", result)
+        return result
+    except json.JSONDecodeError:
+        print("Text is not valid JSON, trying regex...")
+    # 提取 JSON 區域
+    json_part = re.search(r'\[.*?\]', text, re.DOTALL)
+    if not json_part:
+        print("No JSON-like content found")
+        return None
+
+    # 匹配電影資料
+    matches = re.findall(
+        r'"movie":\s*"(.*?)",\s*"date":\s*(null|"[\d-]+"),\s*"recent":\s*(true|false)',
+        json_part.group(0)
+    )
+
+    # 將結果轉換為結構化資料
+    result = []
+    for match in matches:
+        result.append({
+            "movie": match[0],
+            "date": None if match[1] == "null" else match[1].strip('"'),
+            "recent": match[2].lower() == "true"
+        })
+
+    return result
+
+def fetch_movie_source():
+    global movie_source, id_to_name
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT id, name, src, duration AS time FROM movies")
+    movies = cursor.fetchall()  # 获取查询结果
+    conn.close()
+
+    # 将数据封装成字典，以电影名称为键
+    movie_source = {movie['name']: movie for movie in movies}
+    id_to_name = {movie['id']: movie['name'] for movie in movies}
+    print("Loaded movie_source:", movie_source)
+
+def get_movie_id(movie_name):
+    global movie_source  # 声明使用全局变量
+    if not movie_source:  # 如果 movie_source 为空
+        fetch_movie_source()
+    if movie_name in movie_source:
+        return movie_source[movie_name]['id']  # 使用字典键访问 id
+    else:
+        return None  # 如果电影名称不存在，返回 None
+    
+def format_showtimes(showtimes):
+    global id_to_name
+    formatted_result = []
+    for show in showtimes:
+        # 转换 show_time
+        if isinstance(show["show_time"], timedelta):
+            # 将 timedelta 转换为 "HH:MM" 格式
+            total_seconds = int(show["show_time"].total_seconds())
+            hours, remainder = divmod(total_seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            show_time_str = f"{hours:02}:{minutes:02}"
+        else:
+            # 如果是 datetime.time 类型，直接格式化
+            show_time_str = show["show_time"].strftime("%H:%M:%S")
+        id=show["movie_id"]
+        movie_name=id_to_name[id]
+        # 构建格式化后的字典
+        formatted_result.append({
+            "movie_name": movie_name,
+            "show_date": show["show_date"].strftime("%Y-%m-%d"),
+            "show_time": show_time_str,
+            "room": show["room"]
+        })
+    
+    # 返回格式化后的 JSON 字符串
+    return formatted_result
+
+def generate_random_username(length=8):
+    # 使用字母和數字生成隨機名稱
+    characters = string.ascii_letters + string.digits
+    username = ''.join(random.choice(characters) for _ in range(length))
+    return username
+
+def get_showtime(movie_id, date, recent):
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    if date is None and recent:
+        # 如果日期为空且 recent 为真，返回最近的场次
+        cursor.execute("SELECT * FROM showtimes WHERE movie_id=%s AND show_date >= CURDATE() ORDER BY show_date, show_time LIMIT 3",(movie_id,))
+    else:
+        cursor.execute("SELECT * FROM showtimes WHERE movie_id=%s AND show_date=%s", (movie_id, date))
+    showtimes = cursor.fetchall()
+    conn.close()
+    return format_showtimes(showtimes)
+
+#new for booking
+def parse_response_text_forBooking(text):
+    """
+    將返回的 text 轉換為結構化的 JSON。
+    """
+    try:
+        # 嘗試直接將文本解析為 JSON
+        result = json.loads(text)
+        print("Parsed JSON successfully:", result)
+        return result
+    except json.JSONDecodeError:
+        print("Text is not valid JSON, trying regex...")
+    # 提取 JSON 區域
+    json_part = re.search(r'\[.*?\]', text, re.DOTALL)
+    if not json_part:
+        print("No JSON-like content found")
+        return None
+
+    # 匹配電影資料
+    matches = re.findall(
+        r'"movie":\s*"(.*?)",\s*"date":\s*(null|"[\d-]+"),\s*"time":\s*"(.*?)",\s*"seats":\s*(\d+),\s*"user_name":\s*"(.*?)",\s*"tickets":\s*"(Adult|Child|Student)"',
+        json_part.group(0)
+    )
+
+
+    # 將結果轉換為結構化資料
+    result = []
+    for match in matches:
+        result.append({
+            "movie": match[0], #if match[0] != "Unknown" else ask_more_information(),
+            "date": None if match[1] == "null" else match[1].strip('"'),
+            "time": match[2], #if match[0] != "Unknown" else ask_more_information(),
+            "seats": match[3],
+            "user_name":match[4] if match[4] != "Unknown" else generate_random_username(),
+            "tickets": match[5]
+        })
+
+    return result
+
+#new for booking
+def book_tickets(movie_id, user_name, reservation_date, reservation_time, seats, tickets):
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        # Step 1: 查詢場次資訊
+        cursor.execute(
+            "SELECT * FROM showtimes WHERE movie_id = %s AND show_date = %s AND show_time = %s",
+            (movie_id, reservation_date, reservation_time)
+        )
+        showtime = cursor.fetchone()
+
+        if not showtime:
+            return {"error": "指定的場次不存在！"}
+        
+        # 假設每個場次初始座位數為 100，這裡可以根據實際需求修改。
+        max_seats = 32
+        # 計算已預訂座位數
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(LENGTH(seats) - LENGTH(REPLACE(seats, ',', '')) + 1), 0) AS reserved_seats 
+            FROM reservations 
+            WHERE movie_id = %s AND reservation_date = %s AND reservation_time = %s""", 
+            (movie_id, reservation_date, reservation_time)
+        )
+        result = cursor.fetchone()
+        reserved_seats = int(result["reserved_seats"])
+        print(f"Reserved seats: {reserved_seats}")
+        # reserved_seats = int(result["reserved_seats"]) if result["reserved_seats"] else 0
+        available_seats = max_seats - reserved_seats
+
+        seats = int(seats)  # 確保 seats 是整數
+        seats_list = [str(i) for i in range(1, seats + 1)]  # 生成座位號列表
+        if seats > available_seats:
+            return {"error": f"場次剩餘座位不足，目前剩餘：{available_seats} 個座位。"}
+        
+        # Step 2: 插入到 reservations 表
+        cursor.execute(
+            "INSERT INTO reservations (movie_id, user_name, reservation_date, reservation_time, seats, tickets) VALUES (%s, %s, %s, %s, %s, %s)",
+            (movie_id, user_name, reservation_date, reservation_time,  ",".join(seats_list), seats)
+        )
+
+        # 提交事務
+        conn.commit()
+        conn.close()
+        return {"success": "訂票成功！"}
+
+    except Exception as e:
+        conn.rollback()  # 發生錯誤時回滾
+        return {"error": f"訂票失敗：{e}"}
+
+    finally:
+        conn.close()
 
 @app.route("/api/movie/<int:movie_id>/showtimes", methods=["GET"])
 def get_movie_showtimes(movie_id):
@@ -310,12 +797,21 @@ def delete_reservation():
     except Exception as e:
         print("Error:", e)  # 打印错误日志
         return jsonify({"error": str(e)}), 500
+    
+@app.route("/callback", methods=['POST'])
+def callback():
+    # get X-Line-Signature header value
+    signature = request.headers['X-Line-Signature']
+    # get request body as text
+    body = request.get_data(as_text=True)
+    app.logger.info("Request body: " + body)
 
-
-
-
-clean_up_showtimes()
-generate_showtimes()
+    # parse webhook body
+    try:
+        handler.handle(body, signature)
+    except InvalidSignatureError:
+        abort(400)
+    return 'OK'
 
 @app.route("/")
 def home():
@@ -325,5 +821,159 @@ def home():
 def reservation():
     return render_template("reservation.html")
 
+@app.route("/gemini")
+def gemini():
+    return render_template("gemini.html")
+
+@app.route("/call_llm", methods=["POST"])
+def call_llm():
+    if request.method == "POST":
+        data = request.form
+        print(data)           
+        to_keyword = ""
+        if len(scenario_chat.history)>0:
+            to_keyword = data["message"]
+        else:
+            to_keyword = role_scenario + data["message"]
+        try:
+            result=scenario_chat.send_message(to_keyword)
+        except Exception as e:
+            print(e)
+            return "這不是我能回答的"
+        scenario=result.text.replace("\n", "")
+        if scenario == "Search":
+            if len(searchkey_chat.history)>0:
+                to_se = data["message"]
+            else:
+                to_se = role_searchkey + data["message"]
+            try:
+                result=searchkey_chat.send_message(to_se)
+            except Exception as e:
+                print(e)
+                return "這不是我能回答的"
+            text_json=result.text.replace("\n", "")
+            real_json=parse_response_text(text_json)
+            print(real_json)
+            ###開始正式查詢
+            all_result=[]
+            for i in real_json:
+                movie_name=i["movie"]
+                print(movie_name)
+                id=get_movie_id(movie_name)
+                result=get_showtime(id, i["date"], i["recent"])
+                all_result.append(result)
+            if len(recommendation_chat.history)>0:
+                to_re = "提出的問題:"+data["message"]+"，官方回應資料:"+str(all_result)
+            else:
+                to_re = role_recommend +"，提出的問題:"+data["message"]+"，官方回應資料:"+str(all_result)
+            try:
+                result=recommendation_chat.send_message(to_re)
+            except Exception as e:
+                print(e)
+                return "這不是我能回答的"
+#-----------------booking-------------------
+        elif scenario=="Booking":                           
+            # Step 1: 確定輸入訊息
+            if len(searchkey_chat.history) > 0:
+                to_se = data["message"]
+            else:
+                to_se = role_bookingkey + data["message"]
+
+            try:
+                # 解析用戶輸入，提取訂票需求
+                result = bookingkey_chat.send_message(to_se)
+            except Exception as e:
+                print(e)
+                return "這不是我能回答的"
+
+            # 將返回的文字轉為結構化資料
+            text_json = result.text.replace("\n", "")
+            booking_request = parse_response_text_forBooking(text_json)
+            print("解析的訂票需求：", booking_request)
+
+            # Step 2: 確認訂票資訊
+            all_result = []
+            for i in booking_request:
+                movie_name = i["movie"]
+                date = i["date"]
+                time = i["time"]  # 場次時間
+                seats = i["seats"]  if "seats" in i else "1" # 預設 1 個座位
+                user_name = i["user_name"] if "user_name" in i else "None"
+                tickets = i["tickets"] if "tickets" in i else "Adult"
+                if date==None or time==None or movie_name==None or seats==None or tickets==None:
+                    all_result.append({"error": "缺少必要參數"})
+                    continue
+
+
+                # 查詢電影 ID
+                movie_id = get_movie_id(movie_name)
+                if not movie_id:
+                    all_result.append({"error": f"找不到電影：{movie_name}"})
+                    print(f"找不到電影：{movie_name}")
+                    continue
+                print(f"電影 ID: {movie_id}")
+                # Step 3: 訂票邏輯
+                booking_result = book_tickets(
+                    movie_id=movie_id,
+                    user_name=user_name,
+                    reservation_date=date,
+                    reservation_time=time,
+                    seats=seats,
+                    tickets=tickets
+                )
+
+                all_result.append(booking_result)
+
+            # Step 4: 回傳結果
+            if len(recommendation_chat.history) > 0:
+                to_re = f"提出的問題: {data['message']}，官方回應資料: {str(all_result)}"
+            else:
+                to_re = f"{role_recommend}，提出的問題: {data['message']}，官方回應資料: {str(all_result)}"
+
+            try:
+                result = recommendation_chat.send_message(to_re)
+            except Exception as e:
+                print(e)
+                return "這不是我能回答的"
+        elif scenario=="Recommend":
+            if len(recommendation_chat.history)>0:
+                to_re = data["message"]
+            else:
+                to_re = role_recommend + data["message"]
+            try:
+                result=recommendation_chat.send_message(to_re)
+            except Exception as e:
+                print(e)
+                return "這不是我能回答的"
+        # else:
+        #     result=keyword_chat.send_message(to_llm)
+        return result.text.replace("\n", "")
+
+clean_up_showtimes()
+generate_showtimes()
+# --------------- Handle Text Message --------------- #
+@handler.add(MessageEvent, message=TextMessageContent)
+def message_text(event):
+    text = event.message.text
+    
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        line_bot_api.reply_message_with_http_info(
+            ReplyMessageRequest(
+                reply_token=event.reply_token,
+                messages=[
+                    # AudioMessage(
+                    #     originalContentUrl=config["Deploy"]["URL"]
+                    #     + "/static/outputaudio_chat.wav", 
+                    #     duration=audio_duration
+                    # ),
+                    TextMessage(text=text)
+                ]
+            )
+        )
+
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    clean_up_showtimes()
+    generate_showtimes()
+    app.run()
