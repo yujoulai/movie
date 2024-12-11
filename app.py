@@ -172,7 +172,7 @@ role_bookingkey = """
 3. time:訂票的場次時間（格式化為00:00:00，預設為10:00:00）。
 4. seats:訂票的座位數量（預設為 1）。
 5. user_name:訂票人的名字（如果未提供，預設為 "Unknown")。
-6. tickets:訂票的票種（只有 "Adult"、"Child"、"Student" 這三個選項），預設為 "Adult"。
+6. tickets:訂票的張數，預設為 "1"。
 7. 如果用戶同時訂購不同電影不同時間或不同票種的場次，請用一個list包裹多個回復。
 返回範例:
 [
@@ -182,7 +182,7 @@ role_bookingkey = """
         "time": "18:00:00",
         "seats": 2,
         "user_name": "Alice",
-        "tickets": "Adult"
+        "tickets": "1"
     }
 ]
 當有多個時:
@@ -193,7 +193,7 @@ role_bookingkey = """
         "time": "18:00:00",
         "seats": 2,
         "user_name": "Alice",
-        "tickets": "Child"
+        "tickets": "1"
     },
     {
         "movie": "Dune",
@@ -201,7 +201,7 @@ role_bookingkey = """
         "time": "20:00:00",
         "seats": 1,
         "user_name": "Bob",
-        "tickets": "Student"
+        "tickets": "1"
     }
 ]
 上述範例做為公版，不會有在括號外的東西出現，或者不符合上述格式的回答。
@@ -547,7 +547,7 @@ def parse_response_text_forBooking(text):
 
     # 匹配電影資料
     matches = re.findall(
-        r'"movie":\s*"(.*?)",\s*"date":\s*(null|"[\d-]+"),\s*"time":\s*"(.*?)",\s*"seats":\s*(\d+),\s*"user_name":\s*"(.*?)",\s*"tickets":\s*"(Adult|Child|Student)"',
+        r'"movie":\s*"(.*?)",\s*"date":\s*(null|"[\d-]+"),\s*"time":\s*"(.*?)",\s*"seats":\s*(\d+),\s*"user_name":\s*"(.*?)",\s*"tickets":\s*"(\d+)"',
         json_part.group(0)
     )
 
@@ -899,7 +899,7 @@ def call_llm():
                 time = i["time"]  # 場次時間
                 seats = i["seats"]  if "seats" in i else "1" # 預設 1 個座位
                 user_name = i["user_name"] if "user_name" in i else "None"
-                tickets = i["tickets"] if "tickets" in i else "Adult"
+                tickets = i["tickets"] if "tickets" in i else "1"
                 if date==None or time==None or movie_name==None or seats==None or tickets==None:
                     all_result.append({"error": "缺少必要參數"})
                     continue
