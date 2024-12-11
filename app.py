@@ -120,10 +120,10 @@ role_recommend = """
 除此之外的電影均為本影廳為上架或已下架的電影，
 而你是一位電影嚮導，
 請與對話者聊天，依照對話者的性格和情感，逐步的了解他，
-如果有給予官方回應資料，請參考提問的問題，然後根據資料內容回答，不要聊其他的，可以更多的追問此電影細節。
+如果有給予官方回應資料，請參考提問的問題，然後根據資料內容回答，請記得換行，不要聊其他的，可以更多的追問此電影細節。
 若無回應資料，則開啟聊天模式，根據情境，如果對方不知道聊什麼或想請你推薦電影，請推薦一部以上的電影來觀看，並且只能推薦我們有上映的電影。
 如果是問某部電影的資訊，不管我們是否有上映均可以回答，請根據電影名稱提供該電影的資訊，包含電影名稱、上映日期、時長、劇情簡介、演員、導演、評分等等，並加以聊天。
-不要回答跟電影不相關的問題。
+不要回答跟電影不相關的問題，禁止出現*。
 """
 role_scenario="""你是一個助手，負責從用戶輸入中提取關鍵字並返回對應的情境名稱，有三種情境：Search、Booking、Recommend。
 1. Search：用戶查詢電影場次。
@@ -162,52 +162,72 @@ role_searchkey = """
     }
 ]
 """
+# role_bookingkey = """
+# 你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次、座位、名字等關鍵列點提取出來。
+# 格式如下:
+# 1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+# 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+# 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
+# 2. date:要訂票的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
+# 3. time:訂票的場次時間（格式化為00:00:00，預設為10:00:00）。
+# 4. seats:訂票的座位數量（預設為 1）。
+# 5. user_name:訂票人的名字（如果未提供，預設為 "Unknown")。
+# 6. tickets:訂票的票種（只有 "Adult"、"Child"、"Student" 這三個選項），預設為 "Adult"。
+# 7. 如果用戶同時訂購不同電影不同時間或不同票種的場次，請用一個list包裹多個回復。
+# 返回範例:
+# [
+#     {
+#         "movie": "Avatar",
+#         "date": "2024-12-12",
+#         "time": "18:00:00",
+#         "seats": 2,
+#         "user_name": "Alice",
+#         "tickets": "Adult"
+#     }
+# ]
+# 當有多個時:
+# [
+#     {
+#         "movie": "Avatar",
+#         "date": "2024-12-12",
+#         "time": "18:00:00",
+#         "seats": 2,
+#         "user_name": "Alice",
+#         "tickets": "Child"
+#     },
+#     {
+#         "movie": "Dune",
+#         "date": null,
+#         "time": "20:00:00",
+#         "seats": 1,
+#         "user_name": "Bob",
+#         "tickets": "Student"
+#     }
+# ]
+# 上述範例做為公版，不會有在括號外的東西出現，或者不符合上述格式的回答。
+# 如果有缺少，請使用預設補充，並且不要回答不相關的問題。
+# """
 role_bookingkey = """
-你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次、座位、名字等關鍵列點提取出來。
-格式如下:
-1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
-《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
-《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
-2. date:要訂票的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
-3. time:訂票的場次時間（格式化為00:00:00，預設為10:00:00）。
-4. seats:訂票的座位數量（預設為 1）。
-5. user_name:訂票人的名字（如果未提供，預設為 "Unknown")。
-6. tickets:訂票的票種（只有 "Adult"、"Child"、"Student" 這三個選項），預設為 "Adult"。
-7. 如果用戶同時訂購不同電影不同時間或不同票種的場次，請用一個list包裹多個回復。
-返回範例:
-[
-    {
-        "movie": "Avatar",
-        "date": "2024-12-12",
-        "time": "18:00:00",
-        "seats": 2,
-        "user_name": "Alice",
-        "tickets": "Adult"
-    }
-]
-當有多個時:
-[
-    {
-        "movie": "Avatar",
-        "date": "2024-12-12",
-        "time": "18:00:00",
-        "seats": 2,
-        "user_name": "Alice",
-        "tickets": "Child"
-    },
-    {
-        "movie": "Dune",
-        "date": null,
-        "time": "20:00:00",
-        "seats": 1,
-        "user_name": "Bob",
-        "tickets": "Student"
-    }
-]
-上述範例做為公版，不會有在括號外的東西出現，或者不符合上述格式的回答。
-如果有缺少，請使用預設補充，並且不要回答不相關的問題。
-"""
+你是一個智能的訂票助手，專門負責幫助用戶完成電影票的預訂。
 
+1. 如果收到的輸入中有缺失的信息（如電影名稱:需對應到我們有上映的電影、日期、時間、座位數、票種等)。
+1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+# 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+# 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
+2. 若沒有提到該項目的資訊，一律用null表示。
+3. 當所有必要的信息齊全後，請返回一個 JSON 格式的結構化結果。格式如下：
+[
+    {
+        "movie": "<電影名稱>",
+        "date": "<YYYY-MM-DD>",
+        "time": "<HH:MM:SS>",
+        "seats": "<座位數量>",
+        "user_name": "<用戶名稱>",
+    }
+]
+4. 如果收到的輸入已包含完整的數據，直接返回結構化 JSON，不需要進行額外的詢問。
+6. 回答應符合 JSON 格式，不能有多餘的文字。
+"""
 UPLOAD_FOLDER = 'static'
 
 # --------------- Flask & Line Bot --------------- #
@@ -527,6 +547,15 @@ def get_showtime(movie_id, date, recent):
     conn.close()
     return format_showtimes(showtimes)
 
+def ask_more_information(field_name):
+    prompts = {
+        "movie": "請問您想訂哪一部電影？",
+        "date": "請問您想訂哪一天的票？請提供日期（格式：YYYY-MM-DD）。",
+        "time": "請問您想訂哪個場次？請提供時間（格式：HH:MM:SS）。",
+        "seats": "請問您需要多少個座位？",
+    }
+    return prompts.get(field_name, "缺少必要信息，請提供。")
+
 #new for booking
 def parse_response_text_forBooking(text):
     """
@@ -547,27 +576,29 @@ def parse_response_text_forBooking(text):
 
     # 匹配電影資料
     matches = re.findall(
-        r'"movie":\s*"(.*?)",\s*"date":\s*(null|"[\d-]+"),\s*"time":\s*"(.*?)",\s*"seats":\s*(\d+),\s*"user_name":\s*"(.*?)",\s*"tickets":\s*"(Adult|Child|Student)"',
+        r'"movie":\s*(?:"(.*?)"|null),\s*"date":\s*(?:"([\d-]+)"|null),\s*"time":\s*(?:"(.*?)"|null),\s*"seats":\s*(\d+|null),\s*"user_name":\s*(?:"(.*?)"|null)',
         json_part.group(0)
     )
 
+    if not matches:
+        print("No matches found in the JSON content")
+        return None
 
     # 將結果轉換為結構化資料
     result = []
     for match in matches:
         result.append({
-            "movie": match[0], #if match[0] != "Unknown" else ask_more_information(),
-            "date": None if match[1] == "null" else match[1].strip('"'),
-            "time": match[2], #if match[0] != "Unknown" else ask_more_information(),
-            "seats": match[3],
-            "user_name":match[4] if match[4] != "Unknown" else generate_random_username(),
-            "tickets": match[5]
+            "movie": None if match[0] in (None, "null", "") else match[0],
+            "date": None if match[1] in (None, "null", "") else match[1].strip('"'),
+            "time": None if match[2] in (None, "null", "") else match[2],
+            "seats":  None if match[3] in (None, "null", "") else int(match[3]),
+            "user_name": generate_random_username() if match[4] in (None, "null", "") else match[4],
         })
 
     return result
 
 #new for booking
-def book_tickets(movie_id, user_name, reservation_date, reservation_time, seats, tickets):
+def book_tickets(movie_id, user_name, reservation_date, reservation_time, seats):
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
 
@@ -825,9 +856,12 @@ def reservation():
 def gemini():
     return render_template("gemini.html")
 
+book_state=False
+reservation_json_history=""
 @app.route("/call_llm", methods=["POST"])
 def call_llm():
     if request.method == "POST":
+        global book_state
         data = request.form
         print(data)           
         to_keyword = ""
@@ -841,7 +875,7 @@ def call_llm():
             print(e)
             return "這不是我能回答的"
         scenario=result.text.replace("\n", "")
-        if scenario == "Search":
+        if scenario == "Search" and book_state==False:
             if len(searchkey_chat.history)>0:
                 to_se = data["message"]
             else:
@@ -872,13 +906,17 @@ def call_llm():
                 print(e)
                 return "這不是我能回答的"
 #-----------------booking-------------------
-        elif scenario=="Booking":                           
+        elif scenario=="Booking" or book_state==True:      
+            global reservation_json_history
+            if book_state==False: 
+                book_state=True                    
             # Step 1: 確定輸入訊息
-            if len(searchkey_chat.history) > 0:
-                to_se = data["message"]
+            if len(bookingkey_chat.history) > 0:
+                to_se = data["message"]+str(reservation_json_history)
             else:
-                to_se = role_bookingkey + data["message"]
-
+                
+                to_se = role_bookingkey + data["message"]+str(reservation_json_history)
+                
             try:
                 # 解析用戶輸入，提取訂票需求
                 result = bookingkey_chat.send_message(to_se)
@@ -891,6 +929,32 @@ def call_llm():
             booking_request = parse_response_text_forBooking(text_json)
             print("解析的訂票需求：", booking_request)
 
+            if booking_request:
+                reservation_json_history = booking_request
+
+            # Step 2: 檢測是否有缺失字段
+            for i in booking_request:
+                missing_fields = []
+                if not i.get("movie"):
+                    missing_fields.append("movie")
+                if not i.get("date"):
+                    missing_fields.append("date")
+                if not i.get("time"):
+                    missing_fields.append("time")
+                if not i.get("seats"):
+                    missing_fields.append("seats")
+                
+                if missing_fields:
+                # 生成提示並返回給用戶
+                    prompts = {
+                        "movie": "請問您想訂哪一部電影？",
+                        "date": "想要看哪一天的呢？",
+                        "time": "想訂幾點的呢？",
+                        "seats": "請問您需要多少個座位？"
+                    }
+                    missing_prompt = [prompts[field] for field in missing_fields]
+                    return "\n".join(missing_prompt)
+            
             # Step 2: 確認訂票資訊
             all_result = []
             for i in booking_request:
@@ -899,8 +963,7 @@ def call_llm():
                 time = i["time"]  # 場次時間
                 seats = i["seats"]  if "seats" in i else "1" # 預設 1 個座位
                 user_name = i["user_name"] if "user_name" in i else "None"
-                tickets = i["tickets"] if "tickets" in i else "Adult"
-                if date==None or time==None or movie_name==None or seats==None or tickets==None:
+                if date==None or time==None or movie_name==None or seats==None:
                     all_result.append({"error": "缺少必要參數"})
                     continue
 
@@ -912,6 +975,7 @@ def call_llm():
                     print(f"找不到電影：{movie_name}")
                     continue
                 print(f"電影 ID: {movie_id}")
+
                 # Step 3: 訂票邏輯
                 booking_result = book_tickets(
                     movie_id=movie_id,
@@ -919,23 +983,18 @@ def call_llm():
                     reservation_date=date,
                     reservation_time=time,
                     seats=seats,
-                    tickets=tickets
                 )
-
+                book_state=False
+                reservation_json_history.clear()
                 all_result.append(booking_result)
 
             # Step 4: 回傳結果
-            if len(recommendation_chat.history) > 0:
-                to_re = f"提出的問題: {data['message']}，官方回應資料: {str(all_result)}"
+            if booking_result.get("success"):
+                return "訂票成功！"
             else:
-                to_re = f"{role_recommend}，提出的問題: {data['message']}，官方回應資料: {str(all_result)}"
-
-            try:
-                result = recommendation_chat.send_message(to_re)
-            except Exception as e:
-                print(e)
-                return "這不是我能回答的"
-        elif scenario=="Recommend":
+                return "很抱歉，系統出現錯誤，訂票失敗！"
+        
+        elif scenario=="Recommend" and book_state==False:
             if len(recommendation_chat.history)>0:
                 to_re = data["message"]
             else:
