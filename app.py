@@ -1012,26 +1012,153 @@ clean_up_showtimes()
 generate_showtimes()
 # --------------- Handle Text Message --------------- #
 @handler.add(MessageEvent, message=TextMessageContent)
-def message_text(event):
-    text = event.message.text
-    
+def handle_text_message(event):
+    text = event.message.text  # 獲取使用者發送的文字訊息
+    print(f"Received text message: {text}")
+
+    global book_state
+    global reservation_json_history
+    global user_language  # 儲存使用者語言的全域變數
+
+    try:
+        # 使用 Azure 翻譯服務檢測語言並翻譯文字
+        translated_text= azure_translate(text)
+        language_code = detect_language(text)
+        user_language = language_code  # 儲存使用者語言
+        print(f"Translated text: {translated_text}, Detected language code: {language_code}")
+
+        # 如果是訂票相關的訊息，進行處理
+        if book_state or "訂票" in text or "我要訂" in text:
+            # 新增訂票邏輯
+
+            if book_state:
+                input_message = translated_text + str(reservation_json_history)
+            else:
+                input_message = role_bookingkey + translated_text
+
+            # 呼叫已有的訂票處理邏輯
+            result = bookingkey_chat.send_message(input_message)
+            booking_request = parse_response_text_forBooking(result.text.replace("\n", ""))
+            print("Parsed booking request:", booking_request)
+
+            if booking_request:
+                reservation_json_history = booking_request
+
+            all_result = []
+            for req in booking_request:
+                movie_name = req.get("movie")
+                date = req.get("date")
+                time = req.get("time")
+                seats = req.get("seats", 1)
+                user_name = req.get("user_name", "User")
+
+                if not all([movie_name, date, time, seats]):
+                    all_result.append("缺少必要的訂票資訊！")
+                    continue
+
+                movie_id = get_movie_id(movie_name)
+                if not movie_id:
+                    all_result.append(f"找不到電影：{movie_name}")
+                    continue
+
+                booking_result = book_tickets(
+                    movie_id=movie_id,
+                    user_name=user_name,
+                    reservation_date=date,
+                    reservation_time=time,
+                    seats=seats
+                )
+                all_result.append(booking_result.get("success", booking_result.get("error", "未知錯誤")))
+
+            # 回傳訂票結果
+            if all_result:
+                reply_text = "\n".join(all_result)
+            else:
+                reply_text = "無法完成訂票，請稍後再試。"
+        else:
+            # 非訂票相關訊息，直接回應
+            reply_text = f"請輸入您想要訂票的資訊，或者是想要查詢的內容。"
+
+        # 翻譯回用戶的語言
+        reply_text = azure_translate_to(reply_text, user_language)
+        
+        print('\n',reply_text)
+
+    except Exception as e:
+        print(f"Error in handle_text_message: {e}")
+        reply_text = "很抱歉，處理您的請求時發生錯誤！"
+
+    # 回覆使用者訊息
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
         line_bot_api.reply_message_with_http_info(
             ReplyMessageRequest(
                 reply_token=event.reply_token,
-                messages=[
-                    # AudioMessage(
-                    #     originalContentUrl=config["Deploy"]["URL"]
-                    #     + "/static/outputaudio_chat.wav", 
-                    #     duration=audio_duration
-                    # ),
-                    TextMessage(text=text)
-                ]
+                messages=[TextMessage(text=reply_text)]
             )
         )
 
+def azure_translate(user_input):    
+    try:  # 偵測使用者輸入的語言，儲存起來
+        # 設定目標語言
+        target_languages = [detect_language(user_input)]  # 支援簡體中文和英文的回覆
+        input_text_elements = [user_input]
 
+        # 翻譯後的結果
+        response = text_translator.translate(
+            body=input_text_elements, to_language=target_languages
+        )
+
+        translation = response[0] if response else None
+        result = translation.translations[0].text
+        print('\n',result,'\n')
+        return result
+    
+    except HttpResponseError as exception:
+        if exception.error is not None:
+            print(f"Error Code: {exception.error.code}")
+            print(f"Message: {exception.error.message}")
+        raise
+
+    except Exception as exception:
+        print(f"Error: {exception}")
+        raise
+
+def azure_translate_to(text, target_language):
+    try:
+        response = text_translator.translate(
+            body=[text], to_language=[target_language]
+        )
+        if response and response[0].translations:
+            return response[0].translations[0].text
+        else:
+            return text
+        
+    except Exception as e:
+        print(f"Error in azure_translate_to: {e}")
+        return text
+
+def detect_language(user_input):
+    try:
+        # 使用 Azure 翻譯服務偵測語言
+        input_text_elements = [user_input]
+        response = text_translator.translate(
+            body=input_text_elements, to_language=["en"]  # 偵測語言不需要實際翻譯
+        )
+
+        if response and response[0].detected_language.language:
+            return response[0].detected_language.language  # 回傳語言代碼
+        else:
+            return "unknown"
+
+    except HttpResponseError as exception:
+        print(f"Error Code: {exception.error.code}")
+        print(f"Message: {exception.error.message}")
+        return "error"
+
+    except Exception as exception:
+        print(f"Error: {exception}")
+        return "error"
 if __name__ == "__main__":
     clean_up_showtimes()
     generate_showtimes()
