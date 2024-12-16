@@ -1181,51 +1181,54 @@ def message_image(event):
 
     original_file_name = os.path.basename(tempfile_path)
 
-    # 動態管理上傳的圖片列表
+    # 儲存圖片到目錄
     global uploaded_images
     if 'uploaded_images' not in globals():
         uploaded_images = []
 
-    # 將新圖片加入列表並存儲
     image_path = UPLOAD_FOLDER + "/" + original_file_name
     uploaded_images.append(image_path)
     os.replace(tempfile_path, image_path)
 
-    # 判斷是否與資料庫中的圖片匹配
-    static_dir = 'static/image'  # 資料庫圖片目錄
-    matched_movies = []
+    # 改為動態處理多張圖片
+    try:
+        inputs = ["分析圖片中的文字，並保留分析完的結果，其他的說明文字不要呈現"]
+        for image_path in uploaded_images:
+            upload_image = Image.open(image_path)
+            inputs.append(upload_image)
 
-    uploaded_image = Image.open(image_path)
-    uploaded_hash = imagehash.average_hash(uploaded_image)
-
-    for root, dirs, files in os.walk(static_dir):
-        for file in files:
-            if file.endswith(('.JPG', '.jpg', '.png', '.jpeg')):
-                static_image_path = os.path.join(root, file)
-                static_image = Image.open(static_image_path)
-                static_hash = imagehash.average_hash(static_image)
-                print("\n",uploaded_hash,' ',static_hash)
-
-                # 比對圖片哈希值
-                if uploaded_hash - static_hash < 5:  # 誤差範圍
-                    matched_movies.append(os.path.splitext(file)[0])
-
-    if matched_movies:#
-        movie_names = '\n'.join(matched_movies)
-        #movie_names從資料庫中調出圖片的電影名稱，接著進行訂票
-        finish_message = f"我們檢測到以下電影：\n{movie_names}\n請輸入相關問題或訂票需求。"
-    else:
-        finish_message = "找不到此電影，請檢查後再試。"
+        response = llm.generate_content(inputs)
+         # 移除不需要的提示文字
+        # movie_name = response.text.replace("圖片上的文字是", "").strip()
+        finish_message = f"這部電影的名稱是: {response.text}"
+    except Exception as e:
+        print(f"Error in image processing: {e}")
+        finish_message = "處理圖片時發生錯誤，請稍後再試。"
 
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
         line_bot_api.reply_message_with_http_info(
             ReplyMessageRequest(
                 reply_token=event.reply_token,
-                finish_message=azure_translate(finish_message),
                 messages=[TextMessage(text=finish_message)],
             )
         )
+
+def gemini_llm_sdk(user_input):
+    try:
+        inputs = [user_input]
+        if 'uploaded_images' in globals() and uploaded_images:
+            for image_path in uploaded_images:
+                upload_image = Image.Image.open(image_path)
+                inputs.append(upload_image)
+
+        response = llm.generate_content(inputs)
+        print(f"Question: {user_input}")
+        print(f"Answer: {response.text}")
+        return response.text
+    except Exception as e:
+        print(e)
+        return "皆麽奈夫人故障中。"
 
 if __name__ == "__main__":
     clean_up_showtimes()
