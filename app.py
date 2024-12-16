@@ -13,8 +13,9 @@ import requests
 import string
 import re
 import tempfile
-import imagehash
 from PIL import Image
+import speech_recognition as sr
+from pydub import AudioSegment
 
 # Azure Text Analytics
 from azure.ai.translation.text import TextTranslationClient
@@ -47,7 +48,8 @@ from linebot.v3.exceptions import (
 from linebot.v3.webhooks import (
     MessageEvent,
     TextMessageContent,
-    ImageMessageContent
+    ImageMessageContent,
+    AudioMessageContent
 )
 #決定可以輸出甚麼格式
 from linebot.v3.messaging import (
@@ -1229,7 +1231,56 @@ def gemini_llm_sdk(user_input):
     except Exception as e:
         print(e)
         return "皆麽奈夫人故障中。"
+def process_audio_to_text(audio_content, file_path):
+    """將音訊轉換為文字的邏輯"""
+    # 將音訊儲存為 .m4a 檔案
+    with open(file_path, 'wb') as fd:
+        for chunk in audio_content.iter_content():
+            fd.write(chunk)
 
+    # 進行語音轉文字處理
+    r = sr.Recognizer()
+    AudioSegment.converter =r"static\audio"  # 輸入自己的ffmpeg.exe路徑
+    sound = AudioSegment.from_file_using_temporary_files(file_path)
+    
+    # 將音訊轉換為 .wav 格式
+    wav_path = os.path.splitext(file_path)[0] + '.wav'
+    sound.export(wav_path, format="wav")
+
+    # 使用語音識別
+    with sr.AudioFile(wav_path) as source:
+        audio = r.record(source)
+    text = r.recognize_google(audio, language='zh-Hant')  # 設定語言為中文
+
+    return text
+
+@handler.add(MessageEvent, message=AudioMessageContent) 
+def message_audio(event):
+    """處理使用者發送的語音訊息並回傳轉換後的文字"""
+    message = []
+    
+    if event.message.type == 'audio':
+        # 設定音訊檔案儲存路徑
+        file_path = './static/sound.m4a'
+        
+        # 下載語音檔案
+        audio_content = line_bot_api.get_message_content(event.message.id)
+        
+        # 語音轉文字
+        text = process_audio_to_text(audio_content, file_path)
+        
+        # 回傳轉換後的文字訊息
+        finish_message = text  # 設定回覆的訊息為轉換後的文字
+
+        # 使用 ApiClient 和 MessagingApi 回覆訊息
+        with ApiClient(configuration) as api_client:
+            line_bot_api = MessagingApi(api_client)
+            line_bot_api.reply_message_with_http_info(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[TextMessage(text=finish_message)],
+                )
+            )
 if __name__ == "__main__":
     clean_up_showtimes()
     generate_showtimes()
