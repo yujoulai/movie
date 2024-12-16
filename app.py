@@ -12,6 +12,9 @@ import json
 import requests
 import string
 import re
+import tempfile
+import imagehash
+from PIL import Image
 
 # Azure Text Analytics
 from azure.ai.translation.text import TextTranslationClient
@@ -44,12 +47,14 @@ from linebot.v3.exceptions import (
 from linebot.v3.webhooks import (
     MessageEvent,
     TextMessageContent,
+    ImageMessageContent
 )
 #決定可以輸出甚麼格式
 from linebot.v3.messaging import (
     Configuration,
     ApiClient,
     MessagingApi,
+    MessagingApiBlob,
     ReplyMessageRequest,
     TextMessage,
     AudioMessage
@@ -1159,6 +1164,69 @@ def detect_language(user_input):
     except Exception as exception:
         print(f"Error: {exception}")
         return "error"
+    
+@handler.add(MessageEvent, message=ImageMessageContent)
+def message_image(event):
+
+    with ApiClient(configuration) as api_client:
+        line_bot_blob_api = MessagingApiBlob(api_client)
+        message_content = line_bot_blob_api.get_message_content(
+            message_id=event.message.id
+        )
+        with tempfile.NamedTemporaryFile(
+            dir=UPLOAD_FOLDER, prefix="", delete=False
+        ) as tf:
+            tf.write(message_content)
+            tempfile_path = tf.name
+
+    original_file_name = os.path.basename(tempfile_path)
+
+    # 動態管理上傳的圖片列表
+    global uploaded_images
+    if 'uploaded_images' not in globals():
+        uploaded_images = []
+
+    # 將新圖片加入列表並存儲
+    image_path = UPLOAD_FOLDER + "/" + original_file_name
+    uploaded_images.append(image_path)
+    os.replace(tempfile_path, image_path)
+
+    # 判斷是否與資料庫中的圖片匹配
+    static_dir = 'static/image'  # 資料庫圖片目錄
+    matched_movies = []
+
+    uploaded_image = Image.open(image_path)
+    uploaded_hash = imagehash.average_hash(uploaded_image)
+
+    for root, dirs, files in os.walk(static_dir):
+        for file in files:
+            if file.endswith(('.JPG', '.jpg', '.png', '.jpeg')):
+                static_image_path = os.path.join(root, file)
+                static_image = Image.open(static_image_path)
+                static_hash = imagehash.average_hash(static_image)
+                print("\n",uploaded_hash,' ',static_hash)
+
+                # 比對圖片哈希值
+                if uploaded_hash - static_hash < 5:  # 誤差範圍
+                    matched_movies.append(os.path.splitext(file)[0])
+
+    if matched_movies:#
+        movie_names = '\n'.join(matched_movies)
+        #movie_names從資料庫中調出圖片的電影名稱，接著進行訂票
+        finish_message = f"我們檢測到以下電影：\n{movie_names}\n請輸入相關問題或訂票需求。"
+    else:
+        finish_message = "找不到此電影，請檢查後再試。"
+
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        line_bot_api.reply_message_with_http_info(
+            ReplyMessageRequest(
+                reply_token=event.reply_token,
+                finish_message=azure_translate(finish_message),
+                messages=[TextMessage(text=finish_message)],
+            )
+        )
+
 if __name__ == "__main__":
     clean_up_showtimes()
     generate_showtimes()
