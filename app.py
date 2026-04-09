@@ -2,6 +2,7 @@ import sys
 import configparser
 import os
 from flask import Flask, render_template, jsonify, url_for, request
+from werkzeug.datastructures import ImmutableMultiDict
 from google.generativeai.types import HarmCategory, HarmBlockThreshold
 from configparser import ConfigParser
 import google.generativeai as genai
@@ -9,13 +10,18 @@ import mysql.connector
 from datetime import datetime, timedelta,time
 import random
 import json
+import tempfile
 import requests
+from PIL import Image
+from urllib.parse import quote
 import string
 import re
-import tempfile
-from PIL import Image
+from Ticket_Booking_System import find_nearby_cinemas, get_location_info, query_remaining_seats, generate_remaining_seats
+import datetime as dt
 import speech_recognition as sr
 from pydub import AudioSegment
+from tmdbAPI import tmdb_get_movie_box_office, tmdb_get_movie_id, tmdb_get_movie_reviews, tmdb_get_movie_trailer, tmdb_get_recommendations, tmdb_get_watch_providers
+from movie_details import analyze_reviews, generate_creative_movie_response
 
 # Azure Text Analytics
 from azure.ai.translation.text import TextTranslationClient
@@ -48,6 +54,7 @@ from linebot.v3.exceptions import (
 from linebot.v3.webhooks import (
     MessageEvent,
     TextMessageContent,
+    LocationMessageContent,
     ImageMessageContent,
     AudioMessageContent
 )
@@ -59,8 +66,14 @@ from linebot.v3.messaging import (
     MessagingApiBlob,
     ReplyMessageRequest,
     TextMessage,
-    AudioMessage
+    AudioMessage,
+    FlexMessage,
+    FlexContainer
 )
+
+# 獲取當前時間
+current_time = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
 
 # --------------- Config Parser --------------- #
 config = configparser.ConfigParser()
@@ -109,6 +122,9 @@ llm = genai.GenerativeModel(
 movie_source={}
 id_to_name={}
 
+# 公共時間模組
+time_suffix = f"現在時間是 {current_time}"
+
 # 提取情境的實例
 scenario_chat = llm.start_chat(history=[])
 
@@ -119,9 +135,17 @@ searchkey_chat = llm.start_chat(history=[])
 
 bookingkey_chat = llm.start_chat(history=[])
 
+searchRemainSeats_chat = llm.start_chat(history=[])
+
+recommendORdetails_chat = llm.start_chat(history=[])
+
+recommendORdetails_chat = llm.start_chat(history=[])
+
+movie_title_chat = llm.start_chat(history=[])
+
 #對應不同的角色設定
 role_recommend = """
-目前上映的電影有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+目前上映的電影有《Avatar》、《Dune》、《To All the Boys I've Loved Before》、《Little Woman》、
 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
 《Call Me By Your Name》和《Princess Mononoke》，
 除此之外的電影均為本影廳為上架或已下架的電影，
@@ -132,16 +156,21 @@ role_recommend = """
 如果是問某部電影的資訊，不管我們是否有上映均可以回答，請根據電影名稱提供該電影的資訊，包含電影名稱、上映日期、時長、劇情簡介、演員、導演、評分等等，並加以聊天。
 不要回答跟電影不相關的問題，禁止出現*。
 """
-role_scenario="""你是一個助手，負責從用戶輸入中提取關鍵字並返回對應的情境名稱，有三種情境：Search、Booking、Recommend。
-1. Search：用戶查詢電影場次。
+
+role_scenario="""你是一個助手，負責從用戶輸入中提取關鍵字並返回對應的情境名稱，有五種情境：Search、Booking、Search_remain_seats、Search_movie_detail、Recommend。
+1. Search：用戶查詢電影場次，用戶要提到'場次'才算這個情境。
 2. Booking：用戶有提到他想預訂電影。
-3. Recommend：用戶想要推薦電影或聊電影相關內容或者任何電影的相關資訊，如果不符合Search、Booking條件，一律都算此項情境。
+3. Search_remain_seats：用戶查詢電影剩餘座位。
+4. Recommend：用戶想要推薦電影或聊特定電影相關資訊（例如：movie revenue, release date, overview, genres, popularity, poster, runtime, tagline, vote average, watch providers, reviews, trailer,...），
+如果不符合Search、Booking、Search_remain_seats條件，一律都算此項情境。
 不要回答非以上的情境名稱，也不要有額外回答。
 """
+role_scenario += time_suffix
+
 role_searchkey = """
 你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次等關鍵列點提取出來。
 格式如下:
-1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boys I've Loved Before》、《Little Woman》、
 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
 2. date:要查詢的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
@@ -169,72 +198,64 @@ role_searchkey = """
     }
 ]
 """
-# role_bookingkey = """
-# 你是抓取關鍵字的ai，能夠將使用者的輸入中所詢問的電影名稱、日期、最近場次、座位、名字等關鍵列點提取出來。
-# 格式如下:
-# 1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
-# 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
-# 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
-# 2. date:要訂票的那部電影的日期（如果有具體日期，請格式化為 YYYY-MM-DD，否則為 null)。
-# 3. time:訂票的場次時間（格式化為00:00:00，預設為10:00:00）。
-# 4. seats:訂票的座位數量（預設為 1）。
-# 5. user_name:訂票人的名字（如果未提供，預設為 "Unknown")。
-# 6. tickets:訂票的票種（只有 "Adult"、"Child"、"Student" 這三個選項），預設為 "Adult"。
-# 7. 如果用戶同時訂購不同電影不同時間或不同票種的場次，請用一個list包裹多個回復。
-# 返回範例:
-# [
-#     {
-#         "movie": "Avatar",
-#         "date": "2024-12-12",
-#         "time": "18:00:00",
-#         "seats": 2,
-#         "user_name": "Alice",
-#         "tickets": "Adult"
-#     }
-# ]
-# 當有多個時:
-# [
-#     {
-#         "movie": "Avatar",
-#         "date": "2024-12-12",
-#         "time": "18:00:00",
-#         "seats": 2,
-#         "user_name": "Alice",
-#         "tickets": "Child"
-#     },
-#     {
-#         "movie": "Dune",
-#         "date": null,
-#         "time": "20:00:00",
-#         "seats": 1,
-#         "user_name": "Bob",
-#         "tickets": "Student"
-#     }
-# ]
-# 上述範例做為公版，不會有在括號外的東西出現，或者不符合上述格式的回答。
-# 如果有缺少，請使用預設補充，並且不要回答不相關的問題。
-# """
+role_searchkey += time_suffix
+
 role_bookingkey = """
 你是一個智能的訂票助手，專門負責幫助用戶完成電影票的預訂。
 
 1. 如果收到的輸入中有缺失的信息（如電影名稱:需對應到我們有上映的電影、日期、時間、座位數、票種等)。
-1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boy I've Loved Before》、《Little Woman》、
+2. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boys I've Loved Before》、《Little Woman》、
 # 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
 # 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
-2. 若沒有提到該項目的資訊，一律用null表示。
 3. 當所有必要的信息齊全後，請返回一個 JSON 格式的結構化結果。格式如下：
 [
     {
         "movie": "<電影名稱>",
         "date": "<YYYY-MM-DD>",
         "time": "<HH:MM:SS>",
-        "seats": "<座位數量>",
+        "seats": <座位數量>,
         "user_name": "<用戶名稱>",
     }
 ]
-4. 如果收到的輸入已包含完整的數據，直接返回結構化 JSON，不需要進行額外的詢問。
-6. 回答應符合 JSON 格式，不能有多餘的文字。
+5. 去除多餘的文字 (如頭尾的'''以及json字樣)，只回答符合 JSON 格式的結構化結果。
+6. 如果有缺失的信息，請使用 '' 代替。
+7. date 部分如果沒有提及年份，請使用當前年份(2024)。
 """
+role_bookingkey += f"現在時間是{current_time}"
+
+role_recommendORdetails="""你是一個助手，負責從用戶輸入中提取關鍵字並返回對應的情境名稱，有兩種情境：Movie_details_info、Recommendation。
+1. Movie_details_info：若用戶有指定詢問特定電影資訊，如：YouTube Trailer, Poster, revenue, 等）屬於此情境。
+2. Recommendation：不符合Movie_details_info條件，一律都算此項情境。
+不要回答非以上的情境名稱，也不要有額外回答。
+"""
+
+role_movie_title="""你是一個助手，負責從用戶輸入中提取關鍵字並返回使用者希望查找的電影名稱。
+不要額外回答，只回答使用者想找的特定電影。
+"""
+
+role_searchRemainSeats = """
+你是一個智能的查詢剩餘座位的助手，專門負責幫助用戶查詢電影的剩餘座位。
+
+1. movie:紀錄所提及的電影名稱，只有《Avatar》、《Dune》、《To All the Boys I've Loved Before》、《Little Woman》、
+# 《Fresh》、《Before Sunrise》、《Everything Everywhere All at Once》、《Enola Holmes》、
+# 《Call Me By Your Name》和《Princess Mononoke》這幾個選項。
+2. 接收到的訊息有電影名稱、日期、時間、戲廳等關鍵字，請將這些關鍵字提取出來。
+3. 最少要有電影名稱，其他資訊可以為空。
+4. 請返回一個 JSON 格式的結構化結果。格式如下：
+[
+    {
+        "movie": "<電影名稱>",
+        "date": "<YYYY-MM-DD>",
+        "time": "<HH:MM:SS>",
+        "room": "<戲廳名稱>",
+    }
+]
+5. 去除多餘的文字 (如頭尾的'''以及json字樣)，只回答符合 JSON 格式的結構化結果。
+6. 如果有缺失的信息，請使用 '' 代替。
+7. date 部分如果沒有提及年份，請使用當前年份(2024)。
+"""
+role_searchRemainSeats += time_suffix
+
 UPLOAD_FOLDER = 'static'
 
 # --------------- Flask & Line Bot --------------- #
@@ -267,6 +288,7 @@ configuration = Configuration(
 #     )
 #     return conn
 
+# IGNORE_START
 #要連線自己本機的mysql資料庫 帳號密碼請自己改
 def get_db_connection():
     conn = mysql.connector.connect(
@@ -274,81 +296,11 @@ def get_db_connection():
         user="root",
         password="mysql",
         database="movie_db",
+        charset="utf8mb4"  # 確保使用 utf8mb4 編碼
     )
     return conn
+# IGNORE_END
 
-# get 電影ID
-def get_api_movie_id(movie_name):
-    url = "https://api.themoviedb.org/3/search/movie"
-    params = {
-        "api_key": "667621b92d162532c756a520b12952ea",
-        "query": movie_name,
-        "language": "en-US"
-    }
-    
-    response = requests.get(url, params=params)
-    # 確保 API 請求成功
-    if response.status_code == 200:
-        results = response.json().get("results", [])
-        if results:
-            # 獲取第一個匹配結果的 ID
-            # print(f"Results: \n{results}")
-            # print("-"*40)
-            movie_id = results[0].get("id")
-            print(f"Movie ID for '{movie_name}': {movie_id}")
-            print("-"*40)
-            return movie_id
-        else:
-            print(f"No movie found for '{movie_name}'")
-            return None
-    else:
-        print(f"Failed to fetch data: {response.status_code}")
-        return None
-
-# get 電影影評
-def get_api_movie_reviews(movie_id):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}/reviews"
-    params = {"api_key": "667621b92d162532c756a520b12952ea"}  # 替換為你的 TMDB API 金鑰
-    response = requests.get(url, params=params)
-    
-    if response.status_code == 200:
-        reviews_data = response.json()  # API 返回的 JSON 數據
-        reviews = reviews_data.get("results", [])  # 獲取 "results" 字段中的影評列表
-        contents = []
-
-        # 遍歷影評列表，提取 "content" 字段
-        for review in reviews:
-            content = review.get("content", "No content available")  # 如果沒有 "content"，提供默認值
-            contents.append(content)
-
-        return contents
-    else:
-        print(f"Failed to fetch reviews: {response.status_code}")
-        return None        
-
-# get 電影預告片
-def get_api_movie_trailer(movie_id):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos"
-    params = {
-        "api_key": "667621b92d162532c756a520b12952ea",  # TMDB API 金鑰
-        "language": "en-US"  # 語言
-    }
-
-    response = requests.get(url, params=params)
-
-    if response.status_code == 200:
-        videos = response.json().get("results", [])
-        for video in videos:
-            # 篩選出類型為 "Trailer" 且來源為 "YouTube" 的視頻
-            if video["type"] == "Trailer" and video["site"] == "YouTube":
-                youtube_url = f"https://www.youtube.com/watch?v={video['key']}"
-                print(f"Trailer: {youtube_url}")
-                return youtube_url
-        print("No trailer found.")
-        return None
-    else:
-        print(f"Failed to fetch data: {response.status_code}")
-        return None
 
 # 返回字典格式的結果
 @app.route('/api/moviesource', methods=['GET'])
@@ -487,6 +439,41 @@ def parse_response_text(text):
 
     return result
 
+def parse_response_text_for_remaining_seat(text):
+    """
+    將返回的 text 轉換為結構化的 JSON。
+    """
+    try:
+        # 嘗試直接將文本解析為 JSON
+        result = json.loads(text)
+        print("Parsed JSON successfully:", result)
+        return result
+    except json.JSONDecodeError:
+        print("Text is not valid JSON, trying regex...")
+    # 提取 JSON 區域
+    json_part = re.search(r'\[.*?\]', text, re.DOTALL)
+    if not json_part:
+        print("No JSON-like content found")
+        return None
+
+    # 匹配電影資料
+    matches = re.findall(
+        r'"movie":\s*"(.*?)",\s*"date":\s*(null|""|"[\d-]+"),\s*"time":\s*(null|""|"[\d:]+"),\s*"room":\s*"(.*?)"',
+        json_part.group(0)
+    )
+
+    # 將結果轉換為結構化資料
+    result = []
+    for match in matches:
+        result.append({
+            "movie": match[0],
+            "date": None if match[1] == "null" else match[1].strip('"'),
+            "time": None if match[2] == "null" else match[2].strip('"'),
+            "room": match[3]
+        })
+
+    return result
+
 def fetch_movie_source():
     global movie_source, id_to_name
     conn = get_db_connection()
@@ -581,9 +568,11 @@ def parse_response_text_forBooking(text):
         print("No JSON-like content found")
         return None
 
+    print(json_part.group(0))
+    
     # 匹配電影資料
     matches = re.findall(
-        r'"movie":\s*(?:"(.*?)"|null),\s*"date":\s*(?:"([\d-]+)"|null),\s*"time":\s*(?:"(.*?)"|null),\s*"seats":\s*(\d+|null),\s*"user_name":\s*(?:"(.*?)"|null)',
+        r'"movie":\s*(?:"(.*?)"|null),\s*"date":\s*(?:"([\d-]+)"|null),\s*"time":\s*(?:"(.*?)"|null),\s*"seats":\s*(?:(\d+)|null|""),\s*"user_name":\s*(?:"(.*?)"|null|"")',
         json_part.group(0)
     )
 
@@ -866,22 +855,28 @@ def gemini():
 book_state=False
 reservation_json_history=""
 @app.route("/call_llm", methods=["POST"])
-def call_llm():
+def call_llm(input_data = None, lineBot = False):    
+    print("################ call_llm ################")
     if request.method == "POST":
         global book_state
-        data = request.form
-        print(data)           
+        data = request.form             
+        if lineBot:                        
+            data = ImmutableMultiDict([('message', input_data)])        
+        print("data:", data)
         to_keyword = ""
         if len(scenario_chat.history)>0:
             to_keyword = data["message"]
         else:
             to_keyword = role_scenario + data["message"]
+
         try:
             result=scenario_chat.send_message(to_keyword)
         except Exception as e:
             print(e)
             return "這不是我能回答的"
         scenario=result.text.replace("\n", "")
+        print("Scenario: ", scenario)
+            #-----------------Search-------------------#
         if scenario == "Search" and book_state==False:
             if len(searchkey_chat.history)>0:
                 to_se = data["message"]
@@ -895,6 +890,7 @@ def call_llm():
             text_json=result.text.replace("\n", "")
             real_json=parse_response_text(text_json)
             print(real_json)
+            
             ###開始正式查詢
             all_result=[]
             for i in real_json:
@@ -907,12 +903,14 @@ def call_llm():
                 to_re = "提出的問題:"+data["message"]+"，官方回應資料:"+str(all_result)
             else:
                 to_re = role_recommend +"，提出的問題:"+data["message"]+"，官方回應資料:"+str(all_result)
+            
             try:
                 result=recommendation_chat.send_message(to_re)
             except Exception as e:
                 print(e)
                 return "這不是我能回答的"
-#-----------------booking-------------------
+            
+            #-----------------booking-------------------#
         elif scenario=="Booking" or book_state==True:      
             global reservation_json_history
             if book_state==False: 
@@ -960,7 +958,7 @@ def call_llm():
                         "seats": "請問您需要多少個座位？"
                     }
                     missing_prompt = [prompts[field] for field in missing_fields]
-                    return "\n".join(missing_prompt)
+                    return "\n".join(missing_prompt),False
             
             # Step 2: 確認訂票資訊
             all_result = []
@@ -997,114 +995,96 @@ def call_llm():
 
             # Step 4: 回傳結果
             if booking_result.get("success"):
-                return "訂票成功！"
+                generate_remaining_seats()
+                return "訂票成功！\n你的訂票查詢ID為：" + user_name,False
             else:
-                return "很抱歉，系統出現錯誤，訂票失敗！"
-        
+                print("訂票失敗：", booking_result.get("error"))
+                return "很抱歉，系統出現錯誤，訂票失敗！",False
+            
+            #-----------------Recommend-------------------#
         elif scenario=="Recommend" and book_state==False:
-            if len(recommendation_chat.history)>0:
-                to_re = data["message"]
-            else:
-                to_re = role_recommend + data["message"]
+            to_analyze = role_recommendORdetails + f"User input: {data['message']}"
             try:
-                result=recommendation_chat.send_message(to_re)
+                recommendORdetails = recommendORdetails_chat.send_message(to_analyze)
+                print("recommendORdetails: ", recommendORdetails.text)
+            except Exception as e:
+                print(e)
+                return "Error: I can't answer this question."
+            
+            check = recommendORdetails.text.replace("\n", "")
+            print("check: ", check)
+            if check == "Recommendation":
+
+                to_re = role_recommend + "User input: " + data["message"]
+
+                try:
+                    result=recommendation_chat.send_message(to_re)
+                    reply = result.text.replace("\n", "")
+                    return reply, False
+                except Exception as e:
+                    print(e)
+                    return "Error: I can't answer this question."
+            else:
+                toGetTitle = role_movie_title + f"User input: {data['message']}"
+                try:
+                    movie_title = movie_title_chat.send_message(toGetTitle)
+                except Exception as e:
+                    print(e)
+                    return "Error: I can't answer this question."
+                movieName = movie_title.text.replace("\n", "")
+                response = message_movie_detail(movieName)
+
+                # print(movieName)
+                # print(f"Response: {response}")
+                return response, True
+        elif scenario == "Search_remain_seats" and book_state == False:
+            if len(searchRemainSeats_chat.history)>0:
+                to_se = data["message"]
+            else:
+                to_se = role_searchRemainSeats + data["message"]
+            try:
+                result=searchRemainSeats_chat.send_message(to_se)
             except Exception as e:
                 print(e)
                 return "這不是我能回答的"
-        # else:
-        #     result=keyword_chat.send_message(to_llm)
-        return result.text.replace("\n", "")
+            text_json = result.text.replace("\n", "")
+            real_json = parse_response_text_for_remaining_seat(text_json)
+            print(real_json)
+                        
+            result = query_remaining_seats(real_json[0]["movie"], real_json[0]["date"], real_json[0]["time"], real_json[0]["room"])
+            return result
+                
+        return result.text.replace("\n", ""),False
 
+
+
+# ----------------- Initailize SQL ----------------- #
 clean_up_showtimes()
 generate_showtimes()
-# --------------- Handle Text Message --------------- #
-@handler.add(MessageEvent, message=TextMessageContent)
-def handle_text_message(event):
-    text = event.message.text  # 獲取使用者發送的文字訊息
-    print(f"Received text message: {text}")
+generate_remaining_seats()
 
-    global book_state
-    global reservation_json_history
-    global user_language  # 儲存使用者語言的全域變數
+# ----------------- add transtale function to Chatbot ----------------- #
+def process_audio_to_text(audio_content, file_path):
+    """將音訊轉換為文字的邏輯"""
+    # 將音訊儲存為 .m4a 檔案
+    with open(file_path, 'wb') as fd:
+        fd.write(audio_content)
 
-    try:
-        # 使用 Azure 翻譯服務檢測語言並翻譯文字
-        translated_text= azure_translate(text)
-        language_code = detect_language(text)
-        user_language = language_code  # 儲存使用者語言
-        print(f"Translated text: {translated_text}, Detected language code: {language_code}")
+    # 進行語音轉文字處理
+    r = sr.Recognizer()
+    AudioSegment.converter =r"C:\Users\ll092\Downloads\ffmpeg-7.1-full_build\bin\ffmpeg.exe"  # 輸入自己的ffmpeg.exe路徑
+    sound = AudioSegment.from_file_using_temporary_files(file_path)
+    
+    # 將音訊轉換為 .wav 格式
+    wav_path = os.path.splitext(file_path)[0] + '.wav'
+    sound.export(wav_path, format="wav")
 
-        # 如果是訂票相關的訊息，進行處理
-        if book_state or "訂票" in text or "我要訂" in text:
-            # 新增訂票邏輯
+    # 使用語音識別
+    with sr.AudioFile(wav_path) as source:
+        audio = r.record(source)
+    text = r.recognize_google(audio, language='zh-Hant')  # 設定語言為中文
 
-            if book_state:
-                input_message = translated_text + str(reservation_json_history)
-            else:
-                input_message = role_bookingkey + translated_text
-
-            # 呼叫已有的訂票處理邏輯
-            result = bookingkey_chat.send_message(input_message)
-            booking_request = parse_response_text_forBooking(result.text.replace("\n", ""))
-            print("Parsed booking request:", booking_request)
-
-            if booking_request:
-                reservation_json_history = booking_request
-
-            all_result = []
-            for req in booking_request:
-                movie_name = req.get("movie")
-                date = req.get("date")
-                time = req.get("time")
-                seats = req.get("seats", 1)
-                user_name = req.get("user_name", "User")
-
-                if not all([movie_name, date, time, seats]):
-                    all_result.append("缺少必要的訂票資訊！")
-                    continue
-
-                movie_id = get_movie_id(movie_name)
-                if not movie_id:
-                    all_result.append(f"找不到電影：{movie_name}")
-                    continue
-
-                booking_result = book_tickets(
-                    movie_id=movie_id,
-                    user_name=user_name,
-                    reservation_date=date,
-                    reservation_time=time,
-                    seats=seats
-                )
-                all_result.append(booking_result.get("success", booking_result.get("error", "未知錯誤")))
-
-            # 回傳訂票結果
-            if all_result:
-                reply_text = "\n".join(all_result)
-            else:
-                reply_text = "無法完成訂票，請稍後再試。"
-        else:
-            # 非訂票相關訊息，直接回應
-            reply_text = f"請輸入您想要訂票的資訊，或者是想要查詢的內容。"
-
-        # 翻譯回用戶的語言
-        reply_text = azure_translate_to(reply_text, user_language)
-        
-        print('\n',reply_text)
-
-    except Exception as e:
-        print(f"Error in handle_text_message: {e}")
-        reply_text = "很抱歉，處理您的請求時發生錯誤！"
-
-    # 回覆使用者訊息
-    with ApiClient(configuration) as api_client:
-        line_bot_api = MessagingApi(api_client)
-        line_bot_api.reply_message_with_http_info(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[TextMessage(text=reply_text)]
-            )
-        )
-
+    return text
 def azure_translate(user_input):    
     try:  # 偵測使用者輸入的語言，儲存起來
         # 設定目標語言
@@ -1113,7 +1093,7 @@ def azure_translate(user_input):
 
         # 翻譯後的結果
         response = text_translator.translate(
-            body=input_text_elements, to_language=target_languages
+            body=input_text_elements, to_language=["zh-Hant"]
         )
 
         translation = response[0] if response else None
@@ -1132,6 +1112,8 @@ def azure_translate(user_input):
         raise
 
 def azure_translate_to(text, target_language):
+    if target_language == 'zh-Hans':
+        target_language='zh-Hant'
     try:
         response = text_translator.translate(
             body=[text], to_language=[target_language]
@@ -1166,7 +1148,47 @@ def detect_language(user_input):
     except Exception as exception:
         print(f"Error: {exception}")
         return "error"
-    
+
+# --------------- Handle Text Message --------------- #
+@handler.add(MessageEvent, message=TextMessageContent)
+def message_text(event):    
+    text = event.message.text
+    user_id = event.source.user_id
+    global user_language  # 儲存使用者語言的全域變數
+    print(f"Received text: {text}")
+     # 使用 Azure 翻譯服務檢測語言並翻譯文字
+    translated_text= azure_translate(text)
+    language_code = detect_language(text) 
+    user_language = language_code  # 儲存使用者語言
+    print(f"Translated text: {translated_text}, Detected language code: {language_code}")
+    result,remaining_seat = call_llm(translated_text, True)
+    if result == None:
+        print("No response from LLM")
+    print(f"Response: {result}")
+    # 翻譯用戶的語言
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        if remaining_seat:
+            message = FlexMessage(alt_text="hello", contents=FlexContainer.from_json(result))
+            # 使用 push_message 正確提供 'to' 和 'messages'
+            line_bot_api.reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[message]
+                )
+            )
+        else:#需要修改
+            if user_language!="zh-Hant":
+                result = azure_translate_to(result, user_language)
+            line_bot_api.reply_message_with_http_info(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[
+                        TextMessage(text=result)
+                    ]
+                )
+            )
+
 @handler.add(MessageEvent, message=ImageMessageContent)
 def message_image(event):
 
@@ -1202,86 +1224,522 @@ def message_image(event):
         response = llm.generate_content(inputs)
          # 移除不需要的提示文字
         # movie_name = response.text.replace("圖片上的文字是", "").strip()
-        finish_message = f"這部電影的名稱是: {response.text}"
+        # finish_message = f"這部電影的名稱是: {response.text}"
+        movie_name = response.text
+        movie_name = movie_name.replace("\n", " ")
+        flex_message = message_movie_detail(movie_name)
+
     except Exception as e:
         print(f"Error in image processing: {e}")
         finish_message = "處理圖片時發生錯誤，請稍後再試。"
 
     with ApiClient(configuration) as api_client:
+        message = FlexMessage(alt_text="hello", contents=FlexContainer.from_json(flex_message))
         line_bot_api = MessagingApi(api_client)
-        line_bot_api.reply_message_with_http_info(
+        line_bot_api.reply_message(
             ReplyMessageRequest(
                 reply_token=event.reply_token,
-                messages=[TextMessage(text=finish_message)],
+                messages=[message]
             )
         )
 
-def gemini_llm_sdk(user_input):
-    try:
-        inputs = [user_input]
-        if 'uploaded_images' in globals() and uploaded_images:
-            for image_path in uploaded_images:
-                upload_image = Image.Image.open(image_path)
-                inputs.append(upload_image)
+@handler.add(MessageEvent, message=LocationMessageContent)
+def message_location(event):
+    print("event:", event)
+    address, latitude, longitude = get_location_info(event)
+    cinemasList = find_nearby_cinemas(latitude, longitude)
+    if not cinemasList:
+        print("No nearby cinemas found.")        
+        cinemasList.append((0, "沒有找到附近的電影院", address))
 
-        response = llm.generate_content(inputs)
-        print(f"Question: {user_input}")
-        print(f"Answer: {response.text}")
-        return response.text
-    except Exception as e:
-        print(e)
-        return "皆麽奈夫人故障中。"
-def process_audio_to_text(audio_content, file_path):
-    """將音訊轉換為文字的邏輯"""
-    # 將音訊儲存為 .m4a 檔案
-    with open(file_path, 'wb') as fd:
-        for chunk in audio_content.iter_content():
-            fd.write(chunk)
+    flex_message = """{
+    "type": "carousel",
+    "contents": [
+        {
+        "type": "bubble",
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [
+            {
+                "type": "text",
+                "text": "鄰近影廳",
+                "weight": "bold",
+                "size": "xxl",
+                "gravity": "bottom",
+                "color": "#14746F"
+            }
+            ]
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [
+            {
+                "type": "box",
+                "layout": "vertical",
+                "contents": [
+                {
+                    "type": "text",
+                    "text": "THEATER1",
+                    "align": "center",
+                    "decoration": "none",
+                    "weight": "bold",
+                    "position": "relative",
+                    "color": "#FEFEFA"
+                }
+                ],
+                "backgroundColor": "#14746F",
+                "cornerRadius": "xl",
+                "paddingAll": "md",
+                "action": {
+                "type": "uri",
+                "label": "THEATER1",
+                "uri": "URL1"
+                }
+            },
+            {
+                "type": "box",
+                "layout": "vertical",
+                "contents": [
+                {
+                    "type": "text",
+                    "text": "THEATER2",
+                    "align": "center",
+                    "decoration": "none",
+                    "weight": "bold",
+                    "position": "relative",
+                    "color": "#14746F"
+                }
+                ],
+                "backgroundColor": "#C0D6DF",
+                "cornerRadius": "xl",
+                "paddingAll": "md",
+                "action": {
+                "type": "uri",
+                "label": "THEATER2",
+                "uri": "URL2"
+                }
+            },
+            {
+                "type": "box",
+                "layout": "vertical",
+                "contents": [
+                {
+                    "type": "text",
+                    "text": "THEATER3",
+                    "align": "center",
+                    "decoration": "none",
+                    "weight": "bold",
+                    "position": "relative",
+                    "color": "#FEFEFA"
+                }
+                ],
+                "backgroundColor": "#14746F",
+                "cornerRadius": "xl",
+                "paddingAll": "md",
+                "action": {
+                "type": "uri",
+                "label": "THEATER3",
+                "uri": "URL3"
+                }
+            }
+            ],
+            "spacing": "xxl"
+        }
+        }
+    ]
+    }"""
 
-    # 進行語音轉文字處理
-    r = sr.Recognizer()
-    AudioSegment.converter =r"static\audio"  # 輸入自己的ffmpeg.exe路徑
-    sound = AudioSegment.from_file_using_temporary_files(file_path)
-    
-    # 將音訊轉換為 .wav 格式
-    wav_path = os.path.splitext(file_path)[0] + '.wav'
-    sound.export(wav_path, format="wav")
+    for i, cinema in enumerate(cinemasList[:3]):
+        name = cinema[0][1]
+        address = cinema[0][2]
+        encoded_address = quote(address)
+        flex_message = flex_message.replace(f"THEATER{i+1}", name)
+        flex_message = flex_message.replace(f"URL{i+1}", f"https://maps.google.com/?q={encoded_address}")
 
-    # 使用語音識別
-    with sr.AudioFile(wav_path) as source:
-        audio = r.record(source)
-    text = r.recognize_google(audio, language='zh-Hant')  # 設定語言為中文
+    # Save flex_message to a txt file
+    with open('flex_message.txt', 'w', encoding='utf-8') as file:
+        file.write(flex_message)
 
-    return text
+    print("cinemasList:", cinemasList)
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        message = FlexMessage(alt_text="hello", contents=FlexContainer.from_json(flex_message))
+        # 使用 push_message 正確提供 'to' 和 'messages'
+        line_bot_api.reply_message(
+            ReplyMessageRequest(
+                reply_token=event.reply_token,
+                messages=[message]
+            )
+        )  
 
 @handler.add(MessageEvent, message=AudioMessageContent) 
 def message_audio(event):
     """處理使用者發送的語音訊息並回傳轉換後的文字"""
     message = []
-    
-    if event.message.type == 'audio':
-        # 設定音訊檔案儲存路徑
-        file_path = './static/sound.m4a'
-        
-        # 下載語音檔案
-        audio_content = line_bot_api.get_message_content(event.message.id)
-        
-        # 語音轉文字
-        text = process_audio_to_text(audio_content, file_path)
-        
-        # 回傳轉換後的文字訊息
-        finish_message = text  # 設定回覆的訊息為轉換後的文字
 
-        # 使用 ApiClient 和 MessagingApi 回覆訊息
-        with ApiClient(configuration) as api_client:
-            line_bot_api = MessagingApi(api_client)
+    with ApiClient(configuration) as api_client:  # 初始化 API 客戶端
+        line_bot_blob_api = MessagingApiBlob(api_client)  # 使用 MessagingApiBlob
+        audio_content = line_bot_blob_api.get_message_content(event.message.id)  # 下載音訊檔案
+    
+    # 設定音訊檔案儲存路徑
+    file_path = './static/audio/sound.m4a'
+    global user_language  # 儲存使用者語言的全域變數
+    # 儲存音訊檔案並轉換為文字
+    text = process_audio_to_text(audio_content, file_path)
+    result,remaining_seat = call_llm(text, True)
+    if result == None:
+        print("No response from LLM")
+    print(f"Response: {result}")
+
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        if remaining_seat:
+            message = FlexMessage(alt_text="hello", contents=FlexContainer.from_json(result))
+            # 使用 push_message 正確提供 'to' 和 'messages'
+            line_bot_api.reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[message]
+                )
+            )
+        else:#需要修改
             line_bot_api.reply_message_with_http_info(
                 ReplyMessageRequest(
                     reply_token=event.reply_token,
-                    messages=[TextMessage(text=finish_message)],
+                    messages=[
+                        TextMessage(text=result)
+                    ]
                 )
             )
+
+def message_movie_detail(movie_name):
+    movieID = tmdb_get_movie_id(movie_name)
+    movie_data = tmdb_get_movie_box_office(movieID)
+    
+    title = movie_data.get("title", "N/A")
+    revenue = movie_data.get("revenue", "N/A")  # 全球票房收入
+    release_date = movie_data.get("release_date", "N/A")
+    genres = movie_data.get("genres", [])
+    popularity = movie_data.get("popularity", "N/A")
+    poster_path = movie_data.get("poster_path", None)
+    runtime = movie_data.get("runtime", "N/A")
+    tagline = movie_data.get("tagline", "N/A")
+    vote_average = movie_data.get("vote_average", "N/A")
+
+    summary = analyze_reviews(title)
+    recommendations = tmdb_get_recommendations(movieID)
+    trailer_url = tmdb_get_movie_trailer(movieID)
+
+    genres_text = ", ".join([g['name'] for g in genres])
+
+    flex_message = f"""{{
+    "type": "carousel",
+    "contents": [
+      {{
+        "type": "bubble",
+        "hero": {{
+          "type": "image",
+          "url": "https://image.tmdb.org/t/p/w500{poster_path}",
+          "size": "full",
+          "aspectRatio": "13:20",
+          "aspectMode": "cover"
+        }},
+        "body": {{
+          "type": "box",
+          "layout": "vertical",
+          "contents": [
+            {{
+              "type": "text",
+              "text": "{title}",
+              "size": "xl",
+              "weight": "bold"
+            }},
+            {{
+              "type": "text",
+              "text": "{genres_text}",
+              "color": "#666666",
+              "wrap": true
+            }}
+          ]
+        }},
+        "footer": {{
+          "type": "box",
+          "layout": "vertical",
+          "contents": [
+            {{
+              "type": "button",
+              "action": {{
+                "type": "uri",
+                "label": "Click to watch the movie trailer",
+                "uri": "{trailer_url}"
+              }},
+              "height": "sm",
+              "margin": "none",
+              "color": "#635147"
+            }}
+          ]
+        }}
+      }},
+      {{
+        "type": "bubble",
+        "body": {{
+          "type": "box",
+          "layout": "vertical",
+          "contents": [
+            {{
+              "type": "text",
+              "text": "電影資訊",
+              "size": "xl",
+              "weight": "bold"
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "🗓  Release Date",
+                  "offsetTop": "sm",
+                  "flex": 0,
+                  "margin": "sm",
+                  "weight": "bold"
+                }},
+                {{
+                  "type": "text",
+                  "text": "{release_date}",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "gravity": "bottom",
+                  "margin": "sm",
+                  "offsetTop": "sm"
+                }}
+              ]
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "⏳ Runtime",
+                  "offsetTop": "sm",
+                  "flex": 0,
+                  "margin": "sm",
+                  "weight": "bold"
+                }},
+                {{
+                  "type": "text",
+                  "text": "{runtime} 分鐘",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "gravity": "bottom",
+                  "margin": "sm",
+                  "offsetTop": "sm"
+                }}
+              ]
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "💰 Box Office",
+                  "offsetTop": "sm",
+                  "flex": 0,
+                  "margin": "sm",
+                  "weight": "bold"
+                }},
+                {{
+                  "type": "text",
+                  "text": "US$ {revenue}",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "gravity": "bottom",
+                  "margin": "sm",
+                  "offsetTop": "sm"
+                }}
+              ]
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "⭐️ Rating",
+                  "offsetTop": "sm",
+                  "flex": 0,
+                  "margin": "sm",
+                  "weight": "bold"
+                }},
+                {{
+                  "type": "text",
+                  "text": "{vote_average} / 10",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "gravity": "bottom",
+                  "margin": "sm",
+                  "offsetTop": "sm"
+                }}
+              ]
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "📊 Popularity",
+                  "offsetTop": "sm",
+                  "flex": 0,
+                  "margin": "sm",
+                  "weight": "bold"
+                }},
+                {{
+                  "type": "text",
+                  "text": "{popularity}",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "gravity": "bottom",
+                  "margin": "sm",
+                  "offsetTop": "sm"
+                }}
+              ]
+            }},
+            {{
+              "type": "separator",
+              "margin": "xxl"
+            }},
+            {{
+              "type": "text",
+              "text": "📝 {tagline}",
+              "weight": "bold",
+              "offsetTop": "lg",
+              "wrap": true,
+              "size": "lg"
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "{summary}",
+                  "weight": "regular",
+                  "wrap": true,
+                  "scaling": false
+                }}
+              ],
+              "offsetTop": "xxl",
+              "paddingBottom": "lg"
+            }},
+            {{
+              "type": "separator",
+              "margin": "xxl"
+            }},
+            {{
+              "type": "text",
+              "text": "🌟 Recommended Movies",
+              "weight": "bold",
+              "offsetTop": "lg",
+              "size": "lg"
+            }}, 
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "1. REC1",
+                  "weight": "regular",
+                  "wrap": true
+                }},
+                {{
+                  "type": "text",
+                  "text": "VOTE1 / 10",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "margin": "sm"
+                }}
+              ],
+              "offsetTop": "xxl"
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "2. REC2",
+                  "weight": "regular",
+                  "wrap": true
+                }},
+                {{
+                  "type": "text",
+                  "text": "VOTE2 / 10",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "margin": "sm"
+                }}
+              ],
+              "offsetTop": "xxl"
+            }},
+            {{
+              "type": "box",
+              "layout": "baseline",
+              "contents": [
+                {{
+                  "type": "text",
+                  "text": "3. REC3",
+                  "weight": "regular",
+                  "wrap": true
+                }},
+                {{
+                  "type": "text",
+                  "text": "VOTE3 / 10",
+                  "size": "md",
+                  "color": "#696969",
+                  "align": "end",
+                  "margin": "sm",
+                  "offsetBottom": "none"
+                }}
+              ],
+              "offsetTop": "xxl",
+              "paddingBottom": "lg"
+            }}
+          ],
+          "backgroundColor": "#FEFEFA",
+          "justifyContent": "center"
+        }}
+      }}
+    ]
+  }}
+    """
+    
+    for idx, rec in enumerate(recommendations[:3], start=1):
+        mm = f"REC{idx}"
+        m = rec['title']
+        vv = f"VOTE{idx}"
+        v = f"{rec['vote_average']}"
+        print("v: ", v)
+        flex_message = flex_message.replace(mm, m)
+        flex_message = flex_message.replace(vv, v)
+
+    return flex_message
+
+
+
 if __name__ == "__main__":
     clean_up_showtimes()
     generate_showtimes()
-    app.run()
+    app.run(port=5001)
